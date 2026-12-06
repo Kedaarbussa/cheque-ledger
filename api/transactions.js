@@ -35,6 +35,27 @@ export default async function handler(req, res) {
                 break;
             }
             case 'POST': {
+                if (Array.isArray(req.body)) {
+                    if (req.body.length === 0) {
+                        res.status(400).json({ error: "Empty transactions array" });
+                        return;
+                    }
+                    const nowIso = new Date().toISOString();
+                    const docs = req.body.map((item) => {
+                        const doc = { ...item };
+                        if (doc.id) delete doc.id;
+                        doc.createdAt = nowIso;
+                        return doc;
+                    });
+                    const result = await collection.insertMany(docs);
+                    const saved = docs.map((doc, idx) => ({
+                        ...doc,
+                        id: result.insertedIds[idx].toString()
+                    }));
+                    res.status(201).json(saved);
+                    break;
+                }
+
                 const newTxn = req.body;
                 // Remove frontend ID if present, let Mongo create _id
                 if (newTxn.id) delete newTxn.id;

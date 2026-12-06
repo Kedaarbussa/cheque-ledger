@@ -1,8 +1,9 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { AlertCircle, IndianRupee, ArrowRightLeft, Plus, Edit2, Trash2, Calendar, CheckCircle2, Search, Filter, Pencil, ChevronDown, ChevronUp, Bell, LogOut, Download, X, Save } from 'lucide-react';
+import { AlertCircle, IndianRupee, ArrowRightLeft, Plus, Edit2, Trash2, Calendar, CheckCircle2, Search, Filter, Pencil, ChevronDown, ChevronUp, Bell, LogOut, Download, Upload, X, Save } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
+import { loadTesseract, preprocessImageForOcr, parseTableOcrText, parseExcelClipboardText, parseHtmlTableClipboard } from './utils/chequeOcr';
 import './App.css';
 
 function App() {
@@ -55,6 +56,52 @@ function App() {
     const [currentPage, setCurrentPage] = useState(1);
     const itemsPerPage = 20;
 
+    // Bulk Screenshot Import States
+    const [showImportModal, setShowImportModal] = useState(false);
+    const [importPreviewUrl, setImportPreviewUrl] = useState(null);
+    const [isImportScanning, setIsImportScanning] = useState(false);
+    const [isImportSaving, setIsImportSaving] = useState(false);
+    const [importError, setImportError] = useState(null);
+    const [importYear, setImportYear] = useState(() => new Date().getFullYear());
+    const [importRows, setImportRows] = useState([]);
+    const [importDragActive, setImportDragActive] = useState(false);
+    const [importSource, setImportSource] = useState(null);
+    const [excelPasteText, setExcelPasteText] = useState('');
+
+    // Lock body scroll when any modal is open
+    useEffect(() => {
+        document.body.style.overflow = (showAddForm || showImportModal) ? 'hidden' : '';
+        return () => {
+            document.body.style.overflow = '';
+        };
+    }, [showAddForm, showImportModal]);
+
+    // Cleanup preview image URL on unmount or replacement
+    useEffect(() => {
+        return () => {
+            if (importPreviewUrl) {
+                URL.revokeObjectURL(importPreviewUrl);
+            }
+        };
+    }, [importPreviewUrl]);
+
+    const existingChequeNos = useMemo(() => {
+        const set = new Set();
+        transactions.forEach((t) => {
+            if (t.chequeNo) set.add(t.chequeNo.trim());
+        });
+        return set;
+    }, [transactions]);
+
+    const handleTabChange = (tab) => {
+        setActiveTab(tab);
+        if (tab === 'active-cheques') {
+            setSortConfig({ key: 'chequeNo', direction: 'asc' });
+        } else {
+            setSortConfig({ key: 'date', direction: 'asc' });
+        }
+    };
+
     const toggleAlertDate = (dateKey) => {
         setExpandedAlertDates(prev => ({
             ...prev,
@@ -87,6 +134,249 @@ function App() {
             currency: 'INR',
             maximumFractionDigits: 0,
         }).format(amount);
+    };
+
+    const openImportModal = () => {
+        setImportYear(new Date().getFullYear());
+        setImportRows([]);
+        setImportError(null);
+        setImportPreviewUrl(null);
+        setImportSource(null);
+        setExcelPasteText('');
+        setShowImportModal(true);
+    };
+
+    const closeImportModal = () => {
+        setShowImportModal(false);
+        setImportPreviewUrl(null);
+        setImportRows([]);
+        setImportError(null);
+        setImportSource(null);
+        setExcelPasteText('');
+        setIsImportScanning(false);
+        setIsImportSaving(false);
+    };
+
+    const applyParsedImportRows = (parsed, sourceLabel) => {
+        if (parsed.length === 0) {
+            setImportError(
+                sourceLabel === 'excel'
+                    ? 'Could not find valid rows in the pasted Excel data. Make sure each row has at least a date/cheque no/payee and an amount.'
+                    : 'No table rows could be detected automatically. You can paste directly from Excel or add rows manually below.'
+            );
+            return;
+        }
+
+        const seenInBatch = new Set();
+        const rowsWithMeta = parsed.map((row, index) => {
+            const cleanNo = (row.chequeNo || '').trim();
+            const isDup = Boolean(cleanNo && (existingChequeNos.has(cleanNo) || seenInBatch.has(cleanNo)));
+            if (cleanNo) seenInBatch.add(cleanNo);
+            return {
+                tempId: `${Date.now()}-${index}`,
+                selected: !isDup,
+                isDuplicate: isDup,
+                date: row.date,
+                chequeNo: cleanNo,
+                payee: row.payee,
+                amount: row.amount
+            };
+        });
+
+        setImportError(null);
+        setImportSource(sourceLabel);
+        setImportRows(rowsWithMeta);
+    };
+
+    const handleExcelTextChange = (textValue) => {
+        setExcelPasteText(textValue);
+        if (!textValue.trim()) return;
+        setImportPreviewUrl(null);
+        const parsed = parseExcelClipboardText(textValue, importYear);
+        applyParsedImportRows(parsed, 'excel');
+    };
+
+    const processImportScreenshot = async (file) => {
+        if (!file || !file.type.startsWith('image/')) return;
+
+        const previewUrl = URL.createObjectURL(file);
+        setImportPreviewUrl(previewUrl);
+        setExcelPasteText('');
+        setIsImportScanning(true);
+        setImportError(null);
+        setImportRows([]);
+        setImportSource('screenshot');
+
+        try {
+            const [preprocessedBlob, Tesseract] = await Promise.all([
+                preprocessImageForOcr(file),
+                loadTesseract()
+            ]);
+            const { data: { text } } = await Tesseract.recognize(preprocessedBlob, 'eng');
+            const parsed = parseTableOcrText(text, importYear);
+            applyParsedImportRows(parsed, 'screenshot');
+        } catch (err) {
+            console.error('Screenshot OCR failed:', err);
+            setImportError('Failed to scan the screenshot. Please check your internet connection (needed once for OCR) or paste directly from Excel.');
+        } finally {
+            setIsImportScanning(false);
+        }
+    };
+
+    const handleImportPaste = (e) => {
+        // Don't hijack normal typing/pasting inside preview table inputs or year input
+        const targetTag = e.target?.tagName?.toLowerCase();
+        if (targetTag === 'input' && e.target.closest('.import-preview-section')) {
+            return;
+        }
+
+        const clipboard = e.clipboardData;
+        if (!clipboard) return;
+
+        // Check Excel / spreadsheet text & HTML BEFORE image (Windows Excel puts both text and an image bitmap on clipboard!)
+        const plainText = clipboard.getData('text/plain') || '';
+        const htmlText = clipboard.getData('text/html') || '';
+
+        if (plainText.includes('\t') || (plainText.trim().includes('\n') && /\d/.test(plainText))) {
+            e.preventDefault();
+            setImportPreviewUrl(null);
+            setExcelPasteText(plainText);
+            const parsed = parseExcelClipboardText(plainText, importYear);
+            applyParsedImportRows(parsed, 'excel');
+            return;
+        }
+
+        if (htmlText && /<tr[\s>]/i.test(htmlText)) {
+            const htmlParsed = parseHtmlTableClipboard(htmlText, importYear);
+            if (htmlParsed.length > 0) {
+                e.preventDefault();
+                setImportPreviewUrl(null);
+                setExcelPasteText(plainText);
+                applyParsedImportRows(htmlParsed, 'excel');
+                return;
+            }
+        }
+
+        const items = clipboard.items;
+        if (!items) return;
+        for (let i = 0; i < items.length; i++) {
+            if (items[i].type.indexOf('image') !== -1) {
+                const file = items[i].getAsFile();
+                if (file) {
+                    e.preventDefault();
+                    processImportScreenshot(file);
+                }
+                break;
+            }
+        }
+    };
+
+    const handleImportDrop = (e) => {
+        e.preventDefault();
+        setImportDragActive(false);
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+            processImportScreenshot(e.dataTransfer.files[0]);
+        }
+    };
+
+    const handleImportFileChange = (e) => {
+        if (e.target.files && e.target.files[0]) {
+            processImportScreenshot(e.target.files[0]);
+            e.target.value = '';
+        }
+    };
+
+    const handleImportYearChange = (newYearValue) => {
+        const parsedYear = parseInt(newYearValue, 10);
+        if (!Number.isFinite(parsedYear) || parsedYear < 2000 || parsedYear > 2100) return;
+        setImportYear(parsedYear);
+        setImportRows((prev) =>
+            prev.map((row) => {
+                if (/^\d{4}-\d{2}-\d{2}$/.test(row.date)) {
+                    return { ...row, date: `${parsedYear}${row.date.slice(4)}` };
+                }
+                return row;
+            })
+        );
+    };
+
+    const updateImportRow = (tempId, field, value) => {
+        setImportRows((prev) =>
+            prev.map((row) => {
+                if (row.tempId !== tempId) return row;
+                const updated = { ...row, [field]: value };
+                if (field === 'chequeNo') {
+                    const cleanNo = value.trim();
+                    updated.isDuplicate = Boolean(cleanNo && existingChequeNos.has(cleanNo));
+                }
+                return updated;
+            })
+        );
+    };
+
+    const addBlankImportRow = () => {
+        setImportRows((prev) => [
+            ...prev,
+            {
+                tempId: `${Date.now()}-${Math.random()}`,
+                selected: true,
+                isDuplicate: false,
+                date: `${importYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`,
+                chequeNo: '',
+                payee: '',
+                amount: ''
+            }
+        ]);
+    };
+
+    const removeImportRow = (tempId) => {
+        setImportRows((prev) => prev.filter((row) => row.tempId !== tempId));
+    };
+
+    const toggleAllImportRows = (checked) => {
+        setImportRows((prev) => prev.map((row) => ({ ...row, selected: checked })));
+    };
+
+    const handleConfirmBulkImport = async () => {
+        const validSelected = importRows.filter(
+            (r) => r.selected && r.date && r.payee.trim() && parseFloat(r.amount) > 0
+        );
+        if (validSelected.length === 0) return;
+
+        setIsImportSaving(true);
+        setImportError(null);
+
+        const payload = validSelected.map((r) => ({
+            type: 'withdrawal',
+            status: 'pending',
+            date: r.date,
+            chequeNo: r.chequeNo.trim(),
+            payee: r.payee.trim(),
+            amount: parseFloat(r.amount),
+            userId: user.uid,
+            userEmail: user.email
+        }));
+
+        try {
+            const resp = await fetch('/api/transactions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (resp.ok) {
+                const savedItems = await resp.json();
+                const itemsArray = Array.isArray(savedItems) ? savedItems : [savedItems];
+                setTransactions((prev) => [...prev, ...itemsArray]);
+                closeImportModal();
+            } else {
+                setImportError('Failed to save imported cheques. Please try again.');
+            }
+        } catch (err) {
+            console.error('Bulk import failed:', err);
+            setImportError('Network error while saving cheques. Please try again.');
+        } finally {
+            setIsImportSaving(false);
+        }
     };
 
     const handleAddCheque = async (e) => {
@@ -382,6 +672,22 @@ function App() {
                     ? a.amount - b.amount
                     : b.amount - a.amount;
             }
+            if (sortConfig.key === 'chequeNo') {
+                const valA = (a.chequeNo || '').trim();
+                const valB = (b.chequeNo || '').trim();
+                if (!valA && !valB) return 0;
+                if (!valA) return 1;
+                if (!valB) return -1;
+
+                const numA = Number(valA);
+                const numB = Number(valB);
+                if (!Number.isNaN(numA) && !Number.isNaN(numB)) {
+                    return sortConfig.direction === 'asc' ? numA - numB : numB - numA;
+                }
+                return sortConfig.direction === 'asc'
+                    ? valA.localeCompare(valB, undefined, { numeric: true })
+                    : valB.localeCompare(valA, undefined, { numeric: true });
+            }
             return 0;
         });
 
@@ -496,6 +802,10 @@ function App() {
                             </div>
                         </div>
                         <div style={{ width: '1px', height: '30px', background: '#E2E8F0' }}></div>
+                        <button className="import-btn" onClick={openImportModal}>
+                            <Upload size={18} />
+                            <span>Bulk Import</span>
+                        </button>
                         <button className="add-btn" onClick={() => setShowAddForm(true)}>
                             <Plus size={20} />
                             <span>New Transaction</span>
@@ -623,37 +933,37 @@ function App() {
                         <div className="tabs">
                             <button
                                 className={`tab-btn ${activeTab === 'all' ? 'active' : ''}`}
-                                onClick={() => setActiveTab('all')}
+                                onClick={() => handleTabChange('all')}
                             >
                                 All
                             </button>
                             <button
                                 className={`tab-btn ${activeTab === 'deposits' ? 'active' : ''}`}
-                                onClick={() => setActiveTab('deposits')}
+                                onClick={() => handleTabChange('deposits')}
                             >
                                 Deposits
                             </button>
                             <button
                                 className={`tab-btn ${activeTab === 'active-cheques' ? 'active' : ''}`}
-                                onClick={() => setActiveTab('active-cheques')}
+                                onClick={() => handleTabChange('active-cheques')}
                             >
                                 Active
                             </button>
                             <button
                                 className={`tab-btn ${activeTab === 'completed-cheques' ? 'active' : ''}`}
-                                onClick={() => setActiveTab('completed-cheques')}
+                                onClick={() => handleTabChange('completed-cheques')}
                             >
                                 Completed
                             </button>
                             <button
                                 className={`tab-btn ${activeTab === 'archived' ? 'active' : ''}`}
-                                onClick={() => setActiveTab('archived')}
+                                onClick={() => handleTabChange('archived')}
                             >
                                 Archived
                             </button>
                             <button
                                 className={`tab-btn ${activeTab === 'summary' ? 'active' : ''}`}
-                                onClick={() => setActiveTab('summary')}
+                                onClick={() => handleTabChange('summary')}
                             >
                                 Summary
                             </button>
@@ -725,7 +1035,9 @@ function App() {
                                                 Date {getSortIcon('date')}
                                             </th>
                                             <th>Entry Date</th>
-                                            <th>Cheque No</th>
+                                            <th className="sortable-header" onClick={() => handleSort('chequeNo')}>
+                                                Cheque No {getSortIcon('chequeNo')}
+                                            </th>
                                             <th>Payee</th>
                                             <th className="amount-col sortable-header" onClick={() => handleSort('amount')}>
                                                 <div className="sortable-content justify-end">
@@ -933,6 +1245,220 @@ function App() {
                                 </button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Bulk Import (Excel Paste & Screenshot) Modal */}
+            {showImportModal && (
+                <div className="modal-overlay" onPaste={handleImportPaste}>
+                    <div className="modal-content modal-content-wide">
+                        <div className="modal-header">
+                            <h2>Bulk Import Cheques (Excel or Screenshot)</h2>
+                            <button className="close-btn" onClick={closeImportModal}>
+                                <X size={24} />
+                            </button>
+                        </div>
+
+                        <div className="import-methods-grid">
+                            <div className="excel-paste-zone">
+                                <div className="excel-paste-header">
+                                    <h4>Copy & Paste from Excel / Sheets</h4>
+                                    <span className="badge badge-success">100% Exact</span>
+                                </div>
+                                <textarea
+                                    className="excel-paste-textarea"
+                                    placeholder={"Copy rows in Excel (Ctrl+C) and paste here (Ctrl+V)...\nExample: 06-Dec  ₹32,615.00  9382  VISHAL AGENCIES"}
+                                    value={excelPasteText}
+                                    onChange={(e) => handleExcelTextChange(e.target.value)}
+                                    rows={4}
+                                />
+                            </div>
+
+                            <div
+                                className={`cheque-upload-zone ${importDragActive ? 'drag-active' : ''}`}
+                                onDragOver={(e) => { e.preventDefault(); setImportDragActive(true); }}
+                                onDragLeave={(e) => { e.preventDefault(); setImportDragActive(false); }}
+                                onDrop={handleImportDrop}
+                                onClick={() => document.getElementById('bulk-cheque-file-input').click()}
+                            >
+                                {isImportScanning && (
+                                    <div className="ocr-loader-overlay">
+                                        <div className="ocr-spinner"></div>
+                                        <span>Reading table entries from screenshot...</span>
+                                    </div>
+                                )}
+                                <Upload size={24} className="cheque-upload-zone-icon" />
+                                <h4>{importPreviewUrl ? 'Upload Another Screenshot' : 'Or Upload Screenshot'}</h4>
+                                <p>Drag & drop an image, click to browse, or Ctrl+V an image</p>
+                                <input
+                                    type="file"
+                                    id="bulk-cheque-file-input"
+                                    style={{ display: 'none' }}
+                                    accept="image/*"
+                                    onChange={handleImportFileChange}
+                                />
+                            </div>
+                        </div>
+
+                        {importError && (
+                            <div className="import-error-banner">
+                                <AlertCircle size={18} />
+                                <span>{importError}</span>
+                            </div>
+                        )}
+
+                        {importPreviewUrl && (
+                            <div className="import-image-preview">
+                                <div className="import-image-preview-label">Uploaded Screenshot (Reference)</div>
+                                <img src={importPreviewUrl} alt="Uploaded cheque table" />
+                            </div>
+                        )}
+
+                        {(importRows.length > 0 || importPreviewUrl || excelPasteText.trim()) && (
+                            <div className="import-preview-section">
+                                <div className="import-toolbar">
+                                    <div className="import-year-control">
+                                        <label htmlFor="import-year-input">Assumed Year:</label>
+                                        <input
+                                            id="import-year-input"
+                                            type="number"
+                                            min="2000"
+                                            max="2100"
+                                            value={importYear}
+                                            onChange={(e) => handleImportYearChange(e.target.value)}
+                                        />
+                                        {importSource && (
+                                            <span className={`badge ${importSource === 'excel' ? 'badge-success' : 'badge-warning'}`}>
+                                                {importSource === 'excel' ? 'Excel Paste' : 'Screenshot OCR'}
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="import-toolbar-right">
+                                        <span className="import-count-badge">
+                                            {importRows.filter((r) => r.selected).length} of {importRows.length} selected
+                                            {' • '}
+                                            Total: {formatCurrency(
+                                                importRows
+                                                    .filter((r) => r.selected && parseFloat(r.amount) > 0)
+                                                    .reduce((sum, r) => sum + parseFloat(r.amount), 0)
+                                            )}
+                                        </span>
+                                        <button type="button" className="btn-add-row" onClick={addBlankImportRow}>
+                                            <Plus size={14} /> Add Row
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {importRows.length > 0 && (
+                                    <div className="import-table-wrap">
+                                        <table className="import-preview-table">
+                                            <thead>
+                                                <tr>
+                                                    <th>
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={importRows.length > 0 && importRows.every((r) => r.selected)}
+                                                            onChange={(e) => toggleAllImportRows(e.target.checked)}
+                                                            title="Select / Deselect All"
+                                                        />
+                                                    </th>
+                                                    <th>Date</th>
+                                                    <th>Cheque No</th>
+                                                    <th>Payee</th>
+                                                    <th>Amount (₹)</th>
+                                                    <th>Note</th>
+                                                    <th></th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {importRows.map((row) => (
+                                                    <tr key={row.tempId} className={!row.selected ? 'import-row-muted' : row.isDuplicate ? 'import-row-duplicate' : ''}>
+                                                        <td>
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={row.selected}
+                                                                onChange={(e) => updateImportRow(row.tempId, 'selected', e.target.checked)}
+                                                            />
+                                                        </td>
+                                                        <td>
+                                                            <input
+                                                                type="date"
+                                                                value={row.date}
+                                                                onChange={(e) => updateImportRow(row.tempId, 'date', e.target.value)}
+                                                            />
+                                                        </td>
+                                                        <td>
+                                                            <input
+                                                                type="text"
+                                                                className="import-input-short"
+                                                                value={row.chequeNo}
+                                                                placeholder="Cheque No"
+                                                                onChange={(e) => updateImportRow(row.tempId, 'chequeNo', e.target.value)}
+                                                            />
+                                                        </td>
+                                                        <td>
+                                                            <input
+                                                                type="text"
+                                                                className="import-input-payee"
+                                                                value={row.payee}
+                                                                placeholder="Payee name"
+                                                                onChange={(e) => updateImportRow(row.tempId, 'payee', e.target.value)}
+                                                            />
+                                                        </td>
+                                                        <td>
+                                                            <input
+                                                                type="number"
+                                                                min="1"
+                                                                step="any"
+                                                                className="import-input-amount"
+                                                                value={row.amount}
+                                                                placeholder="0"
+                                                                onChange={(e) => updateImportRow(row.tempId, 'amount', e.target.value)}
+                                                            />
+                                                        </td>
+                                                        <td>
+                                                            {row.isDuplicate ? (
+                                                                <span className="badge badge-warning" title="Cheque number already exists in ledger">Duplicate</span>
+                                                            ) : (
+                                                                <span className="badge badge-success">New</span>
+                                                            )}
+                                                        </td>
+                                                        <td>
+                                                            <button
+                                                                type="button"
+                                                                className="delete-btn"
+                                                                onClick={() => removeImportRow(row.tempId)}
+                                                                title="Remove row"
+                                                            >
+                                                                <Trash2 size={15} />
+                                                            </button>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        <div className="form-actions">
+                            <button type="button" className="btn-cancel" onClick={closeImportModal} disabled={isImportSaving}>
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                className="btn-save"
+                                disabled={isImportSaving || isImportScanning || importRows.filter((r) => r.selected && r.date && r.payee.trim() && parseFloat(r.amount) > 0).length === 0}
+                                onClick={handleConfirmBulkImport}
+                            >
+                                <CheckCircle2 size={18} />
+                                {isImportSaving
+                                    ? 'Importing...'
+                                    : `Import ${importRows.filter((r) => r.selected && r.date && r.payee.trim() && parseFloat(r.amount) > 0).length} Cheques`}
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}
